@@ -67,12 +67,76 @@ impl ParsedRequestParams {
     }
 }
 
+/// Project a parsed search tree onto a domain-specific filter type.
+/// The callbacks receive implicit equality, field comparisons and grouped expressions.
+pub fn fold_search<T>(
+    value: &Value,
+    comparison: impl Fn(&str, &str, &Value) -> Result<T, RequestQueryException>,
+    all: impl Fn(Vec<T>) -> T,
+    any: impl Fn(Vec<T>) -> T,
+) -> Result<T, RequestQueryException> {
+    fn visit<T>(
+        value: &Value,
+        depth: usize,
+        comparison: &impl Fn(&str, &str, &Value) -> Result<T, RequestQueryException>,
+        all: &impl Fn(Vec<T>) -> T,
+        any: &impl Fn(Vec<T>) -> T,
+    ) -> Result<T, RequestQueryException> {
+        if depth >= 12 {
+            return Err(RequestQueryException::new("Filter is nested too deeply"));
+        }
+        let mut terms = Vec::new();
+        for (field, operand) in value
+            .as_object()
+            .ok_or_else(|| RequestQueryException::new("Expected a filter object"))?
+        {
+            if matches!(field.as_str(), "$and" | "$or") {
+                let children = operand
+                    .as_array()
+                    .ok_or_else(|| RequestQueryException::new("Expected a filter list"))?
+                    .iter()
+                    .map(|child| visit(child, depth + 1, comparison, all, any))
+                    .collect::<Result<_, _>>()?;
+                terms.push(if field == "$and" {
+                    all(children)
+                } else {
+                    any(children)
+                });
+            } else if field.starts_with('$') {
+                return Err(RequestQueryException::new("Unsupported filter group"));
+            } else if let Some(operators) = operand.as_object() {
+                if operators.is_empty() {
+                    return Err(RequestQueryException::new("Expected a comparison operator"));
+                }
+                for (operator, rhs) in operators {
+                    terms.push(comparison(field, operator, rhs)?);
+                }
+            } else {
+                terms.push(comparison(field, "$eq", operand)?);
+            }
+        }
+        Ok(all(terms))
+    }
+    visit(value, 0, &comparison, &all, &any)
+}
+
 /// Restrict stores with scalar lookups to conjunctions of distinct equalities.
 pub fn equality_filters(value: &Value) -> Result<BTreeMap<&str, &Value>, RequestQueryException> {
+    let mut result = BTreeMap::new();
+    for (field, value) in equality_terms(value)? {
+        if result.insert(field, value).is_some() {
+            return Err(RequestQueryException::new("Repeated filter field"));
+        }
+    }
+    Ok(result)
+}
+
+/// Preserve the order and repeated fields of a conjunction of equalities.
+pub fn equality_terms(value: &Value) -> Result<Vec<(&str, &Value)>, RequestQueryException> {
     fn apply<'a>(
         value: &'a Value,
         depth: usize,
-        result: &mut BTreeMap<&'a str, &'a Value>,
+        result: &mut Vec<(&'a str, &'a Value)>,
     ) -> Result<(), RequestQueryException> {
         if depth >= 12 {
             return Err(RequestQueryException::new("Filter is nested too deeply"));
@@ -100,14 +164,12 @@ pub fn equality_filters(value: &Value) -> Result<BTreeMap<&str, &Value>, Request
                 Some(ops) if ops.len() == 1 && ops.contains_key("$eq") => &ops["$eq"],
                 Some(_) => return Err(RequestQueryException::new("Filters support equality")),
             };
-            if result.insert(field.as_str(), value).is_some() {
-                return Err(RequestQueryException::new("Repeated filter field"));
-            }
+            result.push((field.as_str(), value));
         }
         Ok(())
     }
 
-    let mut result = BTreeMap::new();
+    let mut result = Vec::new();
     apply(value, 0, &mut result)?;
     Ok(result)
 }
@@ -181,4 +243,27 @@ mod tests {
             assert!(equality_filters(&bad).is_err());
         }
     }
+}
+
+#[test]
+fn ordered_terms_and_logical_groups_preserve_semantics() {
+    use serde_json::json;
+    let repeated = json!({"$and":[{"tag":null},{"tag":{"$eq":"b"}}]});
+    let terms = equality_terms(&repeated).unwrap();
+    assert_eq!(terms, vec![("tag", &Value::Null), ("tag", &json!("b"))]);
+    assert!(equality_filters(&repeated).is_err());
+    let fold = |v: &Value| {
+        fold_search(
+            v,
+            |field, op, rhs| Ok(format!("{field}{op}{rhs}")),
+            |terms| format!("({})", terms.join(" & ")),
+            |terms| format!("({})", terms.join(" | ")),
+        )
+    };
+    assert_eq!(
+        fold(&json!({"$or":[{"id":1},{"id":{"$gt":2}}]})).unwrap(),
+        "(((id$eq1) | (id$gt2)))"
+    );
+    assert!(fold(&json!({"$or":3})).is_err());
+    assert!(fold(&json!({"id":{}})).is_err());
 }

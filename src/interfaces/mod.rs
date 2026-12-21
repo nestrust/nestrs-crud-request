@@ -11,4 +11,4 @@ pub use request_query_builder_options_interface::{
 };
 
 mod query_values;
-pub use query_values::{Pagination, equality_filters};
+pub use query_values::{Pagination, equality_filters, equality_terms, fold_search};
